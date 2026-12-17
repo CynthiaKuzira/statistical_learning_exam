@@ -1,0 +1,1018 @@
+---
+title: "Statistical Learning II Exam"
+subtitle: "Predicting Credit Card Default"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    number_sections: true
+    latex_engine: pdflatex
+    highlight: tango
+fontsize: 10pt
+geometry: margin=1.8cm
+
+# Keep the main report concise; the full code is printed in the appendix.
+
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{amsmath}
+  - \usepackage{float}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, comment = "", fig.width = 6.6, fig.height = 3.3, fig.align = "center", out.width = "0.94\\linewidth")
+```
+
+\begin{center}
+\textbf{Group Members}
+
+\vspace{0.3cm}
+\renewcommand{\arraystretch}{1.6}
+\begin{tabular}{|c|p{5.5cm}|p{4.5cm}|p{3.5cm}|}
+\hline
+\textbf{No.} & \textbf{Name} & \textbf{Registration Number} & \textbf{Student No.} \\ \hline
+1 & Nabayima Fatuma & 2025/HD06/31632U & 2500713632\\ \hline
+2 & Kuzira Cynthia & 2025/HDO6/22010U & 2500722010\\ \hline
+
+\end{tabular}
+\end{center}
+
+\vspace{0.5cm}
+
+```{r packages, include=FALSE}
+# loading the necessary libraries
+library(tidyverse)
+library(tidymodels)
+library(knitr)
+library(readxl)
+library(dplyr)
+library(corrplot)
+library(keras3)
+Sys.setenv(UV_HTTP_TIMEOUT = 600)   # give slow internet more time to download
+reticulate::py_require(c("tensorflow==2.16.*", "numpy<2"))
+library(keras3)
+theme_set(theme_minimal(base_size = 11))
+
+#setting seed for reproducibility
+set.seed(2026)
+```
+
+```{r, include=FALSE}
+# setting working directory
+
+setwd("C:/Users/USER/Desktop/School/Statistical learning 11 exam")
+list.files("Data")
+```
+
+# Executive summary
+
+This report develops models for predicting whether a credit-card client will default on the next monthly payment. The data contain 30,000 clients from the UCI Machine Learning Repository, with six months of repayment, billing and payment history and demographic information. The response is binary: default or no default.
+
+We use a stratified training--test split and keep the test set untouched until the final comparison. Preprocessing includes recoding undocumented categories, creating three credit-risk summaries, transforming highly skewed monetary variables, dummy encoding nominal variables and standardising numeric predictors. Four models are compared: lasso logistic regression, XGBoost, an RBF support vector machine and a deep neural network.
+
+The main finding is that recent repayment behaviour, especially the most recent repayment-status variable, carries more predictive information than demographic variables. The final model is selected using held-out test performance, probability quality and the cost of missing a defaulter. Interpretations use SHAP values and partial-dependence plots. The model is suitable as an academic demonstration, but it should not be used in a different bank, country or time period without recalibration, fairness checks and monitoring.
+
+# Problem, Data and Preprocessing
+
+## (a) Problem formulation
+
+Credit card default represents severe financial credit risk. Accurately predicting defaults helps banks minimize non-performing loans (financial loss) while continuing to extend credit to reliable customers.
+
+**Objective:** Lenders must decide credit limits and when to intervene early. The objective is to estimate the probability that a credit card client defaults on the next month's payment, using the client's profile and six months of repayment and billing history.
+
+**Response:** The response variable is `default` and is binary (Yes = defaults next month, No = pays)
+
+**Predictors:** The dataset has 23 predictors that we group in four groups.
+
+- Credit limit: `LIMIT_BAL`  
+
+- Demographics: `SEX`, `EDUCATION`,`MARRIAGE`,`AGE`  
+
+- Repayment status for six months: `PAY_1` to `PAY_6`  
+
+- Bill and payment amounts for six months: `BILL_AMT1` to `BILL_AMT6` and `PAY_AMT1` to `PAY_AMT6`
+
+**Aim:** Our primary aim is prediction. In credit risk assessment, the priority is to minimise generalisation loss on unseen applicants rather than test the statistical significance of individual coefficients.
+
+##  (b) Data source and structure
+
+```{r, include=FALSE}
+
+# Loading the dataset
+
+raw_data <- read_excel("Data/default of credit card clients.xls", skip = 1)
+# View(raw_data)  # use interactively in RStudio when checking the import
+```
+
+```{r,include=FALSE}
+
+#cleaning up the names
+
+raw_data <- raw_data %>% 
+  rename(default = last_col())       # "default payment next month"
+if ("PAY_0" %in% names(raw_data)) raw_data <- raw_data %>% 
+  rename(PAY_1 = PAY_0)             # PAY_0 is the most recent month; rename it to match BILL_AMT1
+raw_data <- raw_data %>% select(-any_of("ID"))     # ID carries no information
+raw_data$default <- factor(raw_data$default, levels = c(1, 0), labels = c("Yes", "No"))
+```
+
+
+```{r,include=FALSE}
+# checking if it is loaded as a dataframe
+class(raw_data)
+```
+
+```{r,include=FALSE}
+dim(raw_data)        
+table(raw_data$default)
+```
+
+```{r, include=FALSE}
+# getting the variable types of all variables
+data_types <- data.frame(
+  Variable = names(raw_data),
+  Data_Type = sapply(raw_data, function(x) paste(class(x), collapse = ", "))
+)
+
+print(data_types)
+```
+
+```{r var-types}
+var_types <- tribble(
+  ~Group,              ~Variables,                 ~`Stored as`,    ~`Statistical type`,
+  "Response",          "default",                  "factor",        "Binary (Yes/No)",
+  "Credit limit",      "LIMIT_BAL",                "numeric",       "Continuous (NT dollars)",
+  "Demographics",      "SEX, EDUCATION, MARRIAGE", "numeric codes", "Nominal",
+  "Demographics",      "AGE",                      "numeric",       "Discrete (years)",
+  "Repayment status",  "PAY_1 to PAY_6",           "numeric",       "Ordinal (-2 to 8)",
+  "Bill amounts",      "BILL_AMT1 to BILL_AMT6",   "numeric",       "Continuous (NT dollars)",
+  "Payment amounts",   "PAY_AMT1 to PAY_AMT6",     "numeric",       "Continuous (NT dollars)")
+kable(var_types, booktabs = TRUE, caption = "Variables and their types")
+```
+
+The data come from the UCI Machine Learning Repository (Yeh and Lien, 2009). They cover clients of a Taiwanese bank, observed from April to September 2005. Each row is one client. The file has `r format(nrow(raw_data), big.mark = ",")` observations, `r ncol(raw_data) - 1` predictors and one response. All variables are stored as numbers, but they differ in statistical type (Table 1). `SEX`, `EDUCATION` and `MARRIAGE` are nominal codes, and `PAY_1` to `PAY_6` are ordered delay categories.
+
+
+## (c) Exploratory data analysis
+
+```{r}
+n_missing <- sum(is.na(raw_data))
+n_duplicates <- sum(duplicated(raw_data))
+default_rate <- mean(raw_data$default == "Yes")
+
+# Values that appear in the data but not in the documentation
+odd_codes <- tibble(
+  Variable = c("EDUCATION", "MARRIAGE", "PAY_1 to PAY_6", "PAY_1 to PAY_6", "BILL_AMT1 to BILL_AMT6"),
+  `Undocumented value` = c("0, 5, 6", "0", "-2", "0", "negative"),
+  `Clients affected` = c(
+    sum(raw_data$EDUCATION %in% c(0, 5, 6)),
+    sum(raw_data$MARRIAGE == 0),
+    sum(rowSums(select(raw_data, PAY_1:PAY_6) == -2) > 0),
+    sum(rowSums(select(raw_data, PAY_1:PAY_6) == 0) > 0),
+    sum(rowSums(select(raw_data, BILL_AMT1:BILL_AMT6) < 0) > 0)))
+kable(odd_codes, booktabs = TRUE, caption = "Values not described in the data documentation")
+```
+
+**Missing values and data quality.** There are `r n_missing` missing values. Missingness is hidden in codes instead (Table 2). `EDUCATION` has codes 0, 5 and 6 and `MARRIAGE` has code 0, none of which are documented. They affect few clients, so we merge them into the existing "other" category. `PAY_x` takes the values -2 and 0. Discussions of the dataset describe these as "no credit used" and "revolving credit, minimum paid". They are valid states, so we keep them. Negative bills are credit balances from overpayment and are also valid. There are `r n_duplicates` fully duplicated rows. Clients with identical records can exist, and removing so few rows changes nothing, so we keep them.
+
+**Class balance.** `r round(100 * default_rate, 1)`% of clients default. A model that always predicts "No" would be `r round(100 * (1 - default_rate), 1)`% accurate and useless. This supports our choice of AUC and PR-AUC, and stratified sampling in every split.
+
+```{r eda-dist, fig.cap = "Distributions of credit limit, age, September bill and September payment"}
+
+# drawing distribution graghs
+
+raw_data %>%
+  select(LIMIT_BAL, AGE, BILL_AMT1, PAY_AMT1) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  ggplot(aes(value)) +
+  geom_histogram(bins = 50, fill = "grey40") +
+  facet_wrap(~ variable, scales = "free", nrow = 1) +
+  labs(x = NULL, y = "Clients") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r eda-shape}
+
+# Exploratory data analysis distribution and shape for continous variables
+
+shape_table <- raw_data %>%
+  select(LIMIT_BAL, AGE, BILL_AMT1, BILL_AMT6, PAY_AMT1, PAY_AMT6) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "value") %>%
+  mutate(Variable = factor(Variable, levels = c("LIMIT_BAL", "AGE", "BILL_AMT1", "BILL_AMT6", "PAY_AMT1", "PAY_AMT6"))) %>%
+  group_by(Variable) %>%
+  summarise(Median = median(value),
+            Maximum = max(value),
+            Skewness = mean((value - mean(value))^3) / sd(value)^3,
+            `IQR outliers (%)` = 100 * mean(value < quantile(value, 0.25) - 1.5 * IQR(value) |
+                                            value > quantile(value, 0.75) + 1.5 * IQR(value)))
+kable(shape_table, booktabs = TRUE, digits = c(0, 0, 0, 2, 1), format.args = list(big.mark = ","),
+      caption = "Shape and outliers of the continuous variables")
+```
+
+**Distributions and outliers.** Credit limits, bills and payments are strongly right-skewed (Figure 1, Table 3). Payments are the most extreme, with skewness near `r round(shape_table$Skewness[shape_table$Variable == "PAY_AMT1"], 0)`. The IQR rule flags up to `r round(max(shape_table[["IQR outliers (%)"]]), 0)`% of payment values as outliers. These are large but genuine transactions in a heavy-tailed variable, so deleting or capping them would throw away real information about wealthier clients. We instead reduce their leverage with a log transform. Age ranges from 21 to 79 with no impossible values.
+
+```{r eda-pay, fig.cap = "Default rate by repayment status in each month (categories with at least 30 clients)"}
+
+# Here we select only the defualt codes
+
+raw_data %>%
+  select(default, PAY_1:PAY_6) %>%
+  pivot_longer(-default, names_to = "month", values_to = "status") %>%
+  group_by(month, status) %>%
+  summarise(n = n(), rate = mean(default == "Yes"), .groups = "drop") %>%
+  filter(n >= 30) %>%
+  ggplot(aes(status, rate, colour = month)) +
+  geom_line() +
+  geom_point(size = 1) +
+  scale_x_continuous(breaks = -2:8) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Repayment status (-2 no use, -1 paid in full, 0 revolving, k = k months late)",
+       y = "Default rate", colour = NULL)
+```
+
+```{r eda-cat}
+
+# Relationship with response variable for categorical variables 
+
+cat_table <- raw_data %>%
+  select(default, SEX, EDUCATION, MARRIAGE) %>%
+  pivot_longer(-default, names_to = "Variable", values_to = "Code") %>%
+  group_by(Variable, Code) %>%
+  summarise(Clients = n(), `Default rate (%)` = round(100 * mean(default == "Yes"), 1), .groups = "drop")
+kable(cat_table, booktabs = TRUE, caption = "Default rate by demographic code (raw codes)")
+```
+
+**Relationships with the response.** Repayment status has the strongest relationship with defualt (Figure 2). Clients who paid in full, revolved or did not use the card have defualt rates of 13 to 17%. Default jumps to about 35% after one month's delay and to around 70% after two months. The relationship is a step rather than a straight line, which favours flexible models. The most recent month (`PAY_1`) has the highest correlation with default (r = `r round(cor(raw_data$PAY_1, raw_data$default == "Yes"), 2)`), and the correlation weakens for older months. 
+
+Defaulters have lower credit limits (median NT\$`r format(median(raw_data$LIMIT_BAL[raw_data$default == "Yes"]), big.mark = ",")` against NT\$`r format(median(raw_data$LIMIT_BAL[raw_data$default == "No"]), big.mark = ",")`). This probably reflects the bank's own risk assessment when it set the limit. 
+
+Demographic differences are small (Table 4). Men have slightly higher default rates than women, while the undocumented education categories have relatively low default rates.
+
+
+```{r eda-corr, fig.cap = "Correlations among numeric predictors", fig.height = 4.5}
+
+#Checking for multicollinearity among numeric predictors
+
+cor_matrix <- raw_data %>%
+  select(-default, -SEX, -EDUCATION, -MARRIAGE) %>%
+  cor()
+corrplot(cor_matrix, method = "color", type = "upper", tl.cex = 0.6, tl.col = "black")
+```
+
+**Relationships among predictors.** The six bill amounts are highly correlated (r $\geq$ `r round(min(cor_matrix[paste0("BILL_AMT", 1:6), paste0("BILL_AMT", 1:6)]), 2)`) because unpaid balances roll forward (Figure 3). Repayment statuses in adjacent months are also strongly related. This multicollinearity inflates the variance of unpenalised regression coefficients. It motivates the use of a penalised model and calls for caution when interpreting individual coefficients.
+
+## (d) preprocessing
+
+```{r clean}
+# Deterministic recoding: applies the same rule to every row and learns nothing from the data,
+# so it can be done before the split without leakage
+
+credit <- raw_data %>%
+  mutate(
+    EDUCATION = if_else(EDUCATION %in% c(0, 4, 5, 6), 4, EDUCATION),
+    MARRIAGE  = if_else(MARRIAGE == 0, 3, MARRIAGE),
+    SEX       = factor(SEX, levels = c(1, 2), labels = c("Male", "Female")),
+    EDUCATION = factor(EDUCATION, levels = 1:4, labels = c("Graduate school", "University", "High school", "Other")),
+    MARRIAGE  = factor(MARRIAGE, levels = 1:3, labels = c("Married", "Single", "Other")))
+```
+
+```{r}
+# 80/20 train-test split, stratified on the response
+
+set.seed(2026)
+data_split <- initial_split(credit, prop = 0.8, strata = default)
+train_data <- training(data_split)
+test_data  <- testing(data_split)
+
+# 5-fold stratified cross-validation on the training data for tuning
+folds <- vfold_cv(train_data, v = 5, strata = default)
+
+# Inner train/validation split of the training data, used for the neural network
+# (epoch-level monitoring) and the complexity experiments
+inner_split <- initial_split(train_data, prop = 0.8, strata = default)
+train_inner <- training(inner_split)
+valid_inner <- testing(inner_split)
+```
+
+```{r recipe}
+
+credit_rec <- recipe(default ~ ., data = train_data) %>%
+  # Feature engineering on the raw scale
+  step_mutate(
+    months_delayed = (PAY_1 > 0) + (PAY_2 > 0) + (PAY_3 > 0) + (PAY_4 > 0) + (PAY_5 > 0) + (PAY_6 > 0),
+    util_avg = (BILL_AMT1 + BILL_AMT2 + BILL_AMT3 + BILL_AMT4 + BILL_AMT5 + BILL_AMT6) / (6 * LIMIT_BAL),
+    pay_ratio = pmin((PAY_AMT1 + PAY_AMT2 + PAY_AMT3 + PAY_AMT4 + PAY_AMT5 + PAY_AMT6) /
+                       pmax(BILL_AMT1 + BILL_AMT2 + BILL_AMT3 + BILL_AMT4 + BILL_AMT5 + BILL_AMT6, 1), 5)) %>%
+  # Signed log for bills (can be negative), log1p for non-negative amounts
+  
+  # creating new features
+  step_mutate(across(starts_with("BILL_AMT"), ~ sign(.x) * log1p(abs(.x))),
+              across(c(starts_with("PAY_AMT"), LIMIT_BAL), log1p)) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+
+n_features <- ncol(bake(prep(credit_rec, training = train_data), new_data = NULL)) - 1
+```
+
+Stratified sampling gives `r format(nrow(train_data), big.mark = ",")` training and `r format(nrow(test_data), big.mark = ",")` test clients with the same default rate. All preprocessing steps are included in a `recipes` pipeline within each model's workflow. The pipeline is re-estimated using the training data in each cross-validation fold to prevent information leakage from the validation or test data. The choices are as follows.
+
+
+- **Missing values.** None to impute. Undocumented codes are recoded as described in 1(c). This is a fixed rule applied to each row, so it can safely be done before the split.
+- **Outliers.** We keep them because they are genuine observations. A log transform (signed log for bills, which can be negative) reduces the effect of long tails. This stops a few large values from dominating distance-based methods such as the SVM and from slowing neural network training.
+- **Encoding.** `SEX`, `EDUCATION` and `MARRIAGE` are dummy-coded. We keep `PAY_x` numeric because its order carries meaning (more months late means higher risk). Tree, kernel and network models can still learn the step pattern in Figure 2.
+- **Feature engineering.** We add three summary variables that capture credit risk. These are the number of months with a payment delay, average credit utilisation (bill over limit) and the share of the bill repaid (capped at 5). These summaries reduce six correlated columns into more stable risk indicators.
+- **Scaling.** All predictors are standardised using training means and standard deviations. The lasso penalty, the RBF kernel and gradient-based neural network training all need predictors on a common scale.
+- **Class imbalance.** We do not resample or reweight the data. Up- or down-sampling could distort the predicted probabilities, and calibrated probabilities are part of our aim. We instead account for class imbalance through the evaluation metrics and a decision threshold selected using training data.
+
+After preprocessing, each client is described by `r n_features` features.
+
+# 2. Model Development
+
+## (a) Statistical learning methods: lasso logistic regression and XGBoost
+
+```{r lasso, cache = TRUE}
+credit_metrics <- metric_set(roc_auc, pr_auc, mn_log_loss)
+grid_ctrl <- control_grid(save_pred = TRUE)
+
+lasso_spec <- logistic_reg(penalty = tune(), mixture = 1) %>%
+  set_engine("glmnet")
+
+lasso_wf <- workflow() %>%
+  add_recipe(credit_rec) %>%
+  add_model(lasso_spec)
+
+lasso_grid <- grid_regular(penalty(range = c(-5, -1)), levels = 30)
+
+t0 <- Sys.time()
+lasso_res <- tune_grid(lasso_wf, resamples = folds, grid = lasso_grid,
+                       metrics = credit_metrics, control = grid_ctrl)
+# One-standard-error rule: the largest penalty within 1 SE of the best AUC (a simpler model)
+lasso_best <- select_by_one_std_err(lasso_res, metric = "roc_auc", desc(penalty))
+lasso_fit <- fit(finalize_workflow(lasso_wf, lasso_best), data = train_data)
+lasso_time <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+```
+
+```{r lasso-coefs}
+# glmnet models the probability of the second factor level ("No"),
+# so the signs are flipped to read as effects on the log-odds of default
+lasso_coefs <- tidy(lasso_fit) %>%
+  filter(term != "(Intercept)") %>%
+  mutate(estimate = -estimate)
+n_nonzero <- sum(lasso_coefs$estimate != 0)
+```
+
+**Lasso logistic regression (baseline).** It estimates $\beta$ by maximising the binomial log-likelihood minus an L1 penalty $\lambda\sum_j|\beta_j|$. The penalty shrinks coefficients towards zero and sets some exactly to zero. This performs variable selection and stabilises estimates among the correlated bill amounts.    
+Its assumptions are:  
+-Independent observations (conditional on predictors)  
+-The log-odds of default are linear in the predictors, $\log\{p/(1-p)\} = \beta_0 + x^\top\beta$  
+-standardised predictors so that the penalty treats them equally.  
+We tuned $\lambda$ over 30 values by 5-fold cross-validation. We applied the one-standard-error rule, which picks the largest $\lambda$ whose AUC is within one standard error of the best, favouring the simpler model. The selected model keeps `r n_nonzero` of `r nrow(lasso_coefs)` features (Figure 4).
+
+```{r lasso-plot, fig.cap = "Lasso: cross-validated AUC across the penalty (dashed line is the one-SE choice)", fig.height = 2.6}
+collect_metrics(lasso_res) %>%
+  filter(.metric == "roc_auc") %>%
+  ggplot(aes(penalty, mean)) +
+  geom_errorbar(aes(ymin = mean - std_err, ymax = mean + std_err), colour = "grey60") +
+  geom_line() +
+  geom_point(size = 1) +
+  geom_vline(xintercept = lasso_best$penalty, linetype = 2) +
+  scale_x_log10() +
+  labs(x = "Penalty (lambda, log scale)", y = "CV AUC")
+```
+
+
+```{r xgb, cache = TRUE}
+xgb_spec <- boost_tree(trees = tune(), tree_depth = tune(), learn_rate = tune(), min_n = tune(),
+                       loss_reduction = tune(), sample_size = tune(), mtry = tune()) %>%
+  set_engine("xgboost", nthread = 4) %>%
+  set_mode("classification")
+
+xgb_wf <- workflow() %>%
+  add_recipe(credit_rec) %>%
+  add_model(xgb_spec)
+
+xgb_params <- extract_parameter_set_dials(xgb_spec) %>%
+  update(trees = trees(c(200, 1500)),
+         tree_depth = tree_depth(c(2, 10)),
+         learn_rate = learn_rate(c(-2.5, -1)),
+         mtry = mtry(c(5, 25)),
+         sample_size = sample_prop(c(0.5, 1)))
+
+# Space-filling (Latin hypercube) design covers the 7-dimensional space with 25 candidates
+set.seed(2026)
+xgb_grid <- grid_space_filling(xgb_params, size = 25)
+
+t0 <- Sys.time()
+xgb_res <- tune_grid(xgb_wf, resamples = folds, grid = xgb_grid,
+                     metrics = credit_metrics, control = grid_ctrl)
+xgb_best <- select_best(xgb_res, metric = "roc_auc")
+xgb_fit <- fit(finalize_workflow(xgb_wf, xgb_best), data = train_data)
+xgb_time <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+
+xgb_cv_auc <- show_best(xgb_res, metric = "roc_auc", n = 1)$mean
+```
+
+**Gradient boosted trees (XGBoost, our third model).** Boosting builds an additive model $f(x) = \sum_{m=1}^{M} \eta\, h_m(x)$, where each $h_m$ is a small regression tree fitted to the gradient of the log-loss from the current model. The learning rate $\eta$ shrinks each tree's contribution, so many weak learners correct each other's errors gradually. XGBoost adds regularisation through tree depth, minimum node size, a minimum loss reduction for each split, and row and column subsampling. 
+**Assumptions**
+-It is non parametric so it makes no assumptions of linearity, normality or homoscedasticity. 
+-Invariant to monotonic transformations of continous features
+-It assumes observations are independent and identically distributed(iid). 
+
+We tuned seven hyperparameters on a 25-point space-filling design with 5-fold cross-validation (best CV AUC `r round(xgb_cv_auc, 3)`).
+
+## (b) Support vector machine
+
+```{r svm, cache = TRUE}
+# Kernel SVM training scales between O(n^2) and O(n^3), so tuning uses a stratified subsample
+
+set.seed(2026)
+svm_split <- initial_split(train_data, prop = 5000 / nrow(train_data), strata = default)
+svm_sub <- training(svm_split)
+svm_folds <- vfold_cv(svm_sub, v = 5, strata = default)
+
+svm_spec <- svm_rbf(cost = tune(), rbf_sigma = tune()) %>%
+  set_engine("kernlab") %>%       # parsnip turns on Platt scaling for class probabilities
+  set_mode("classification")
+
+svm_wf <- workflow() %>%
+  add_recipe(credit_rec) %>%
+  add_model(svm_spec)
+
+# A first grid (C from 0.25 to 16, sigma from 0.001 to 0.1) put the best value at its corner
+# (C = 0.25, sigma = 0.1), so the grid is re-centred on that point: C from 2^-6 to 1, sigma from 0.03 to 0.3
+svm_grid <- grid_regular(cost(range = c(-6, 0)), rbf_sigma(range = c(-1.5, -0.5)), levels = c(4, 3))
+
+t0 <- Sys.time()
+svm_res <- tune_grid(svm_wf, resamples = svm_folds, grid = svm_grid,
+                     metrics = credit_metrics, control = grid_ctrl)
+svm_best <- select_best(svm_res, metric = "roc_auc")
+# Final SVM is refitted on the full training set
+svm_fit <- fit(finalize_workflow(svm_wf, svm_best), data = train_data)
+svm_time <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+
+n_sv <- kernlab::nSV(extract_fit_engine(svm_fit))
+```
+
+**Kernel choice.** We used the radial basis function (RBF) kernel $K(x, x') = \exp(-\sigma\lVert x - x'\rVert^2)$.
+
+The EDA showed a non-linear step behaviour in `PAY_1 (default risk abruptly at >=2 months delay) and complex interations between credit utilization and payment amounts. A linear kernel could not model the curved decision boundaries. With a small $\sigma$ the RBF kernel behaves almost linearly, so tuning $\sigma$ lets the data decide how much curvature is needed.
+
+**Tuning.** We tuned the cost parameter $C$ and kernel width $\sigma$ on a 4 $\times$ 3 grid by 5-fold cross-validation (Figure 5). A first grid ($C$ from 0.25 to 16, and  $\sigma$ from 0.001 to 0.1) placed the best value at its corner ($C$ = 0.25, $\sigma$ = 0.1). An optimum on the edge of a grid means the true optimum may lie outside it, so we re-centred the grid on that point ($C$ from 0.016 to 1, $\sigma$ from 0.03 to 0.3).
+Since Kernel SVM training time increases between quadratically and cubically with $n$, we performed tuning on a stratified subsample of 5,000 training clients. We then refitted the chosen model ($C$ = `r signif(svm_best$cost, 3)`, $\sigma$ = `r signif(svm_best$rbf_sigma, 3)`) on the full training set.
+
+**Margin and support vectors.** The SVM identifies a decision boundary that maximises the margin between the two classes. Since the classes overlap considerably, we use a soft margin. This allows some points to fall inside the margin or on the wrong side of the boundary, with the penalty controlled by $C$.   
+A small $C$ allows more margin violations, resulting in a wider and smoother margin (higher bias, lower variance). A large $C$ narrows the margin to fit the training data closely (lower bias, higher variance).   
+Only the support vectors, the points on or inside the margin, determine the boundary. The other points could be removed without changing it. The final model uses `r format(n_sv, big.mark = ",")` support vectors (`r round(100 * n_sv / nrow(train_data), 0)`% of training clients). This high proportion reflects the considerable overlap between the classes. It also explains the slow prediction time, since each new client must be compared with every support vector. SVM outputs are distances from the boundary, not probabilities. Probabilities therefore come from Platt scaling, a logistic model fitted to the SVM scores.
+
+```{r svm-plot, fig.cap = "SVM: cross-validated AUC across cost and kernel width", fig.height = 2.4}
+collect_metrics(svm_res) %>%
+  filter(.metric == "roc_auc") %>%
+  ggplot(aes(factor(signif(cost, 3)), factor(rbf_sigma), fill = mean)) +
+  geom_tile() +
+  geom_text(aes(label = round(mean, 3)), size = 3) +
+  scale_fill_gradient(low = "grey90", high = "grey40") +
+  labs(x = "Cost (C)", y = "Kernel width (sigma)", fill = "CV AUC")
+```
+
+## (c) Deep neural network
+
+```{r dnn}
+# Preprocessing for the network is learned on the inner training set only
+dnn_rec <- prep(credit_rec, training = train_inner)
+x_train <- bake(dnn_rec, new_data = train_inner, all_predictors(), composition = "matrix")
+x_valid <- bake(dnn_rec, new_data = valid_inner, all_predictors(), composition = "matrix")
+x_test  <- bake(dnn_rec, new_data = test_data,   all_predictors(), composition = "matrix")
+y_train <- as.numeric(train_inner$default == "Yes")
+y_valid <- as.numeric(valid_inner$default == "Yes")
+
+# Funnel architecture: each hidden layer has half the units of the one before
+layer_units <- c(128, 64, 32, 16, 8)
+
+dnn_models <- list()
+dnn_histories <- list()
+layer_results <- tibble()
+
+t0 <- Sys.time()
+# A deep network has more than one hidden layer, so we compare 2 to 5 hidden layers
+for (n_layers in 2:5) {
+  set_random_seed(2026)
+  model <- keras_model_sequential(input_shape = ncol(x_train))
+  for (i in 1:n_layers) {
+    model <- model %>%
+      layer_dense(units = layer_units[i], kernel_regularizer = regularizer_l2(1e-4)) %>%
+      layer_batch_normalization() %>%
+      layer_activation("relu") %>%
+      layer_dropout(rate = 0.2)
+  }
+  model <- model %>% layer_dense(units = 1, activation = "sigmoid")
+
+  model %>% compile(optimizer = optimizer_adam(learning_rate = 1e-3),
+                    loss = "binary_crossentropy",
+                    metrics = list(metric_auc(name = "auc")))
+
+  history <- model %>% fit(
+    x_train, y_train,
+    epochs = 150, batch_size = 256,
+    validation_data = list(x_valid, y_valid),
+    callbacks = list(callback_early_stopping(monitor = "val_auc", mode = "max",
+                                             patience = 15, restore_best_weights = TRUE)),
+    verbose = 0)
+
+  # Training AUC is recomputed in prediction mode (no dropout) so it is comparable with validation AUC
+  layer_results <- bind_rows(layer_results, tibble(
+    layers = n_layers,
+    units = paste(layer_units[1:n_layers], collapse = "-"),
+    best_epoch = which.max(history$metrics$val_auc),
+    train_auc = roc_auc_vec(train_inner$default, as.vector(predict(model, x_train, verbose = 0))),
+    val_auc = roc_auc_vec(valid_inner$default, as.vector(predict(model, x_valid, verbose = 0)))))
+
+  dnn_models[[n_layers]] <- model
+  dnn_histories[[n_layers]] <- history
+}
+dnn_time <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+
+# Parsimony rule: the fewest layers within 0.002 of the best validation AUC
+best_layers <- layer_results %>%
+  filter(val_auc >= max(val_auc) - 0.002) %>%
+  slice_min(layers, n = 1) %>%
+  pull(layers)
+dnn_final <- dnn_models[[best_layers]]
+best_row <- layer_results %>% filter(layers == best_layers)
+```
+
+**Architecture.** A deep network has more than one hidden layer, so we compared networks with two to five hidden layers. The network takes the `r ncol(x_train)` standardised features. Each hidden layer has half the units of the one before (128, 64, 32, 16, 8), a common funnel design that gradually reduces the number of units across layers. The final layer has one sigmoid unit that outputs the probability of default. $P(\text{default})$. 
+
+We chose the smallest network whose validation AUC was within 0.002 of the best AUC. This gave **`r best_layers` hidden layers** (`r best_row$units` units, Table 5). Validation AUC barely changed with network depth (`r round(min(layer_results$val_auc), 3)` to `r round(max(layer_results$val_auc), 3)`). This suggests that the signal in the data is modest and is mainly captured by a few strong predictors. Adding more layers increases model complexity without necessarily improving predictive performance.
+
+**Activation, loss and optimiser.** Each hidden layer uses the ReLU activation function, which helps prevent vanishing gradients compared to sigmoid hidden units and allows faster training. The output layer uses a sigmoid activation function with binary cross-entropy loss, which is equivalent to the negative Bernoulli log-likelihood. Minimising this loss helps the model produce calibrated probabilities, which is consistent with our objective. We use Adam with a learning rate of 0.001 and a batch size of 256. Adam adapts the learning rate for each weight during training.
+
+**Regularisation and training stability.** Batch normalisation standardises the inputs to each layer during training, which keeps deeper networks stable. Dropout (rate 0.2) randomly removes units during training to prevent themm from becoming too dependent on each other.. An L2 weight penalty ($10^{-4}$) shrinks the weights controlling model complexity. 
+We use early stopping based on validation AUC (patience 15, with the best weights restored) to prevent the network from fitting noise. Figure 6 shows the training and validation curves for the selected network. Both AUC and loss improve quickly during the first few epochs.After about epoch `r best_row$best_epoch`, training AUC keeps rising and training loss keeps falling, while the validation curves level off. This divergence marks the start of overfitting, so early stopping restored the weights from epoch `r best_row$best_epoch`, where validation AUC peaked.
+```{r dnn-table}
+kable(layer_results %>% rename(`Hidden layers` = layers, Units = units, `Best epoch` = best_epoch,
+                               `Training AUC` = train_auc, `Validation AUC` = val_auc),
+      booktabs = TRUE, digits = 3, caption = "Neural network depth selection on the validation set")
+```
+
+```{r dnn-curves, fig.cap = "Training and validation curves of the selected neural network", fig.height = 3.2}
+plot(dnn_histories[[best_layers]], metrics = c("auc", "loss")) + theme_minimal(base_size = 10)
+```
+
+## (d) Model complexity, bias-variance trade-off and final specification
+
+```{r xgb-depth, cache = TRUE}
+# Vary tree depth with other tuned values fixed, then compare training and validation AUC
+depth_results <- tibble()
+for (d in c(1, 2, 3, 4, 6, 8, 10, 12)) {
+  depth_wf <- finalize_workflow(xgb_wf, xgb_best %>% mutate(tree_depth = d))
+  depth_fit <- fit(depth_wf, data = train_inner)
+  depth_results <- bind_rows(depth_results, tibble(
+    model = "XGBoost: tree depth",
+    complexity = d,
+    Training = roc_auc_vec(train_inner$default, predict(depth_fit, train_inner, type = "prob")$.pred_Yes),
+    Validation = roc_auc_vec(valid_inner$default, predict(depth_fit, valid_inner, type = "prob")$.pred_Yes)))
+}
+```
+
+```{r complexity-plot, fig.cap = "Training and validation AUC as model complexity increases", fig.height = 2.8}
+complexity_results <- bind_rows(
+  depth_results,
+  layer_results %>% transmute(model = "Neural network: hidden layers", complexity = layers,
+                              Training = train_auc, Validation = val_auc))
+
+complexity_results %>%
+  pivot_longer(c(Training, Validation), names_to = "set", values_to = "auc") %>%
+  ggplot(aes(complexity, auc, linetype = set)) +
+  geom_line() +
+  geom_point(size = 1) +
+  facet_wrap(~ model, scales = "free_x") +
+  labs(x = "Complexity", y = "AUC", linetype = NULL)
+
+best_depth <- depth_results$complexity[which.max(depth_results$Validation)]
+```
+
+Each model has a complexity setting that trades bias against variance. We tuned every setting on training data only, using cross-validation or the inner validation set.
+
+- **Lasso.** The penalty $\lambda$ controls model complexity. A large $\lambda$ removes most predictors and underfits. Figure 4 shows that the AUC remains almost unchanged across a range of small $\lambda$ values, which means the extra coefficients add variance without improving fit. The one-SE rule therefore picks a sparser model at no real cost in accuracy.
+- **XGBoost.** Tree depth determines the complexity of interactions the model can capture. Depth 1 (stumps) gives an additive model that underfits. As depth grows, training AUC keeps rising (to `r round(max(depth_results$Training), 2)` at depth 12) while validation AUC peaks at depth `r best_depth` and then declines slightly (Figure 7). The widening gap is the variance cost of deep trees, which is classic overfitting. The tuned model uses depth `r xgb_best$tree_depth`, chosen jointly with the other hyperparameters by cross-validation. Validation AUC is almost unchanged between depths 3 and 8, placing this choice within the range of good performance. The learning rate and number of trees also interact. A lower learning rate requires more trees.
+- **SVM.** $C$ and $\sigma$ together control model flexibility. Large values of both give a wiggly boundary that overfits, and cross-validated AUC falls as $C$ increases (Figure 5). Small values give an almost linear, high-bias boundary. The best setting on the re-centred grid is $C$ = `r signif(svm_best$cost, 3)` and $\sigma$ = `r signif(svm_best$rbf_sigma, 3)`. The heavy class overlap favours a small $C$, that is, a wide margin that tolerates many violations.
+- **Neural network.** Increasing network depth increases model capacity, but neither training nor validation AUC improves with additional layers (Figure 7). The gap between the two remains small across all depths. This suggests that batch normalisation, dropout, the L2 penalty and early stopping help control overfitting. In this case, predictive performance appears to be limited more by the information available in the data than by network size.
+
+Table 6 gives the final specification of each model.
+
+```{r spec-table}
+spec_table <- tribble(
+  ~Model, ~`Final specification`,
+  "Lasso logistic", paste0("lambda = ", signif(lasso_best$penalty, 3), ", ", n_nonzero, " non-zero coefficients"),
+  "XGBoost", paste0(xgb_best$trees, " trees, depth ", xgb_best$tree_depth, ", learning rate ", signif(xgb_best$learn_rate, 3),
+                    ", mtry ", xgb_best$mtry, ", min_n ", xgb_best$min_n, ", subsample ", round(xgb_best$sample_size, 2)),
+  "SVM (RBF)", paste0("C = ", signif(svm_best$cost, 3), ", sigma = ", signif(svm_best$rbf_sigma, 3), ", ",
+                      format(n_sv, big.mark = ","), " support vectors"),
+  "Deep neural network", paste0(best_layers, " hidden layers (", best_row$units, " units), batch norm, ReLU, dropout 0.2, L2 0.0001, Adam, ",
+                                best_row$best_epoch, " epochs"))
+kable(spec_table, booktabs = TRUE, caption = "Final specification of each model")
+```
+
+# 3. Validation and Comparison
+
+## (a) Training, validation and test strategy
+
+We held out a stratified 20% test set (`r format(nrow(test_data), big.mark = ",")` clients) and did not use it until the final comparison. This provides an independent estimate of performance on new clients. We used stratified 5-fold cross-validation on the training set to tune the lasso and XGBoost models. Each fold contains about 4,800 clients and more than 1,000 defaults, giving stable performance estimates. Five folds also keep the computational cost of tuning XGBoost manageable.
+
+We applied the same cross-validation approach to the SVM but used a 5,000-client subsample because of its computational cost. The neural network requires monitoring at each epoch for early stopping. We therefore used a single stratified 80/20 training-validation split. Cross-validating the network would increase the computational cost fivefold, with little expected benefit at this sample size. Since preprocessing is included in each workflow, the transformation and scaling steps are re-estimated within every fold.
+
+**Decision threshold.** Predicted probabilities must be converted into classification decisions. Since missing a defaulter is more costly than raising a false alarm, we selected the threshold that maximises the F2 score for each model. The F2 score gives recall twice the weight of precision. We selected thresholds using out-of-fold predictions from cross-validation, or validation-set predictions for the neural network. We did not use the test set to select thresholds.
+
+```{r thresholds}
+oof_preds <- bind_rows(
+  collect_predictions(lasso_res, parameters = lasso_best %>% select(penalty)) %>%
+    transmute(model = "Lasso logistic", truth = default, .pred_Yes),
+  collect_predictions(xgb_res, parameters = xgb_best) %>%
+    transmute(model = "XGBoost", truth = default, .pred_Yes),
+  collect_predictions(svm_res, parameters = svm_best) %>%
+    transmute(model = "SVM (RBF)", truth = default, .pred_Yes),
+  tibble(model = "Deep neural network", truth = valid_inner$default,
+         .pred_Yes = as.vector(predict(dnn_final, x_valid, verbose = 0))))
+
+threshold_table <- oof_preds %>%
+  cross_join(tibble(threshold = seq(0.05, 0.80, by = 0.01))) %>%
+  group_by(model, threshold) %>%
+  summarise(recall = sum(.pred_Yes >= threshold & truth == "Yes") / sum(truth == "Yes"),
+            precision = sum(.pred_Yes >= threshold & truth == "Yes") / sum(.pred_Yes >= threshold),
+            .groups = "drop") %>%
+  mutate(f2 = 5 * precision * recall / (4 * precision + recall)) %>%
+  group_by(model) %>%
+  slice_max(f2, n = 1, with_ties = FALSE) %>%
+  ungroup()
+```
+
+## (b) Comparison on the held-out test set
+
+```{r test-preds}
+test_preds <- bind_rows(
+  tibble(model = "Lasso logistic", truth = test_data$default,
+         .pred_Yes = predict(lasso_fit, test_data, type = "prob")$.pred_Yes),
+  tibble(model = "XGBoost", truth = test_data$default,
+         .pred_Yes = predict(xgb_fit, test_data, type = "prob")$.pred_Yes),
+  tibble(model = "SVM (RBF)", truth = test_data$default,
+         .pred_Yes = predict(svm_fit, test_data, type = "prob")$.pred_Yes),
+  tibble(model = "Deep neural network", truth = test_data$default,
+         .pred_Yes = as.vector(predict(dnn_final, x_test, verbose = 0))))
+
+# Paired bootstrap of the test set (same resampled clients for every model)
+set.seed(2026)
+boot_auc <- tibble()
+for (b in 1:500) {
+  idx <- sample(nrow(test_data), replace = TRUE)
+  boot_auc <- bind_rows(boot_auc, test_preds %>%
+                          group_by(model) %>%
+                          slice(idx) %>%
+                          summarise(auc = roc_auc_vec(truth, .pred_Yes)) %>%
+                          mutate(b = b))
+}
+
+boot_ci <- boot_auc %>%
+  group_by(model) %>%
+  summarise(`AUC 95% CI` = paste0(sprintf("%.3f", quantile(auc, 0.025)), " to ", sprintf("%.3f", quantile(auc, 0.975))))
+
+boot_diff <- boot_auc %>%
+  left_join(boot_auc %>% filter(model == "XGBoost") %>% select(b, xgb_auc = auc), by = "b") %>%
+  filter(model != "XGBoost") %>%
+  group_by(model) %>%
+  summarise(diff = mean(xgb_auc - auc), lower = quantile(xgb_auc - auc, 0.025),
+            upper = quantile(xgb_auc - auc, 0.975))
+
+time_table <- tibble(model = c("Lasso logistic", "XGBoost", "SVM (RBF)", "Deep neural network"),
+                     `Time (min)` = c(lasso_time, xgb_time, svm_time, dnn_time))
+
+test_table <- test_preds %>%
+  left_join(threshold_table %>% select(model, threshold), by = "model") %>%
+  group_by(model) %>%
+  summarise(AUC = roc_auc_vec(truth, .pred_Yes),
+            `PR-AUC` = pr_auc_vec(truth, .pred_Yes),
+            Brier = brier_class_vec(truth, .pred_Yes),
+            Threshold = first(threshold),
+            Recall = sum(.pred_Yes >= Threshold & truth == "Yes") / sum(truth == "Yes"),
+            Precision = sum(.pred_Yes >= Threshold & truth == "Yes") / sum(.pred_Yes >= Threshold)) %>%
+  mutate(F2 = 5 * Precision * Recall / (4 * Precision + Recall)) %>%
+  left_join(boot_ci, by = "model") %>%
+  left_join(time_table, by = "model") %>%
+  arrange(desc(AUC)) %>%
+  select(Model = model, AUC, `AUC 95% CI`, `PR-AUC`, Brier, Threshold, Recall, Precision, F2, `Time (min)`)
+
+kable(test_table, booktabs = TRUE, digits = 3,
+      caption = "Test set performance (thresholds chosen on training data; time covers tuning and final fit)")
+```
+
+```{r roc-pr, fig.cap = "ROC (left) and precision-recall (right) curves on the test set", fig.show = "hold", out.width = "49%", fig.width = 4, fig.height = 3.2}
+test_preds %>%
+  group_by(model) %>%
+  roc_curve(truth, .pred_Yes) %>%
+  autoplot() +
+  theme(legend.position = "bottom", legend.title = element_blank())
+
+test_preds %>%
+  group_by(model) %>%
+  pr_curve(truth, .pred_Yes) %>%
+  autoplot() +
+  geom_hline(yintercept = mean(test_data$default == "Yes"), linetype = 2) +
+  theme(legend.position = "bottom", legend.title = element_blank())
+```
+
+```{r final-model}
+final_name <- "XGBoost"
+final_threshold <- threshold_table$threshold[threshold_table$model == final_name]
+final_preds <- test_preds %>%
+  filter(model == final_name) %>%
+  mutate(pred_class = factor(if_else(.pred_Yes >= final_threshold, "Yes", "No"), levels = c("Yes", "No")))
+xgb_test_auc <- test_table$AUC[test_table$Model == final_name]
+lasso_diff <- boot_diff %>% filter(model == "Lasso logistic")
+dnn_diff <- boot_diff %>% filter(model == "Deep neural network")
+```
+
+Table 7 and Figure 8 compare the four models on the test set. All four rank clients far above chance, with only a small difference in performance. This suggests that most of the predictive signal in the dataset comes from a few strong predictors. The dashed line in the precision-recall (PR) plot represents the base rate (`r round(100 * mean(test_data$default == "Yes"), 1)`%), which is the precision a random classifier would achieve.
+
+**Final model.** We selected **XGBoost**. It has the highest AUC and PR-AUC and the lowest Brier score. Its paired bootstrap advantage over the lasso is `r round(lasso_diff$diff, 3)` (95% CI `r round(lasso_diff$lower, 3)` to `r round(lasso_diff$upper, 3)`). The neural network is a close second, `r round(dnn_diff$diff, 3)` behind (95% CI `r round(dnn_diff$lower, 3)` to `r round(dnn_diff$upper, 3)`). `r if (dnn_diff$lower > 0) "The interval excludes zero, so the lead of XGBoost is small but real." else "The interval includes zero, so the two are statistically tied on ranking ability. XGBoost still wins on cost, interpretability and ease of deployment."` XGBoost also gives exact feature attributions and predicts in milliseconds.
+
+**Generalisation.** The test AUC of XGBoost (`r round(xgb_test_auc, 3)`) is close to its cross-validated AUC (`r round(xgb_cv_auc, 3)`), so tuning did not overfit the folds and the estimate should hold for new clients from the same population. At the F2 threshold of `r final_threshold`, the model catches `r round(100 * test_table$Recall[test_table$Model == "XGBoost"], 0)`% of defaulters (Table 8). The cost is lower precision, which suits a lender who would rather review a false alarm than miss a default. The threshold is low because it favours recall, so the model flags `r round(100 * mean(final_preds$pred_class == "Yes"), 0)`% of clients for review. Figure 9 shows that predicted probabilities lie almost on the diagonal across deciles. The model is well calibrated, so its probabilities can be used directly for pricing or limit decisions.
+
+**Computational cost.** The lasso has the lowest computational cost. XGBoost takes longer to tune because it has seven hyperparameters, but fitting and prediction are fast. The SVM is the most computationally expensive, even with tuning on a subsample. Fitting the final model on 24,000 clients accounts for most of the cost. Prediction is also slow because each new client must be compared with thousands of support vectors. The neural network trains in minutes on a laptop CPU but requires a Python backend. For the app, we avoid this dependency by implementing the trained network in plain R (Section 5).
+
+```{r conf-mat}
+conf <- conf_mat(final_preds, truth = truth, estimate = pred_class)
+kable(as.data.frame.matrix(conf$table), booktabs = TRUE,
+      caption = paste0(final_name, " confusion matrix on the test set (rows predicted, columns actual), threshold ", final_threshold))
+```
+
+```{r calibration, fig.cap = "Calibration of XGBoost on the test set (deciles of predicted probability)", fig.height = 2.8, fig.width = 3.5}
+final_preds %>%
+  mutate(bin = ntile(.pred_Yes, 10)) %>%
+  group_by(bin) %>%
+  summarise(predicted = mean(.pred_Yes), observed = mean(truth == "Yes")) %>%
+  ggplot(aes(predicted, observed)) +
+  geom_abline(linetype = 2, colour = "grey50") +
+  geom_line() +
+  geom_point() +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Mean predicted probability", y = "Observed default rate")
+```
+
+# 4. Interpretation and Limitations
+
+## (a) Interpretation of the final model
+
+
+```{r shap}
+# Exact TreeSHAP contributions computed by xgboost on the test set
+xgb_booster <- extract_fit_engine(xgb_fit)
+x_test_xgb <- bake(extract_recipe(xgb_fit), new_data = test_data, all_predictors(), composition = "matrix")
+shap_values <- predict(xgb_booster, newdata = x_test_xgb, predcontrib = TRUE)
+shap_values <- shap_values[, 1:ncol(x_test_xgb)]   # drop the bias column
+
+shap_importance <- tibble(feature = colnames(x_test_xgb),
+                          mean_abs_shap = colMeans(abs(shap_values))) %>%
+  slice_max(mean_abs_shap, n = 10)
+```
+
+```{r shap-plot, fig.cap = "XGBoost: mean absolute SHAP value of the ten most important features", fig.height = 2.8}
+ggplot(shap_importance, aes(mean_abs_shap, reorder(feature, mean_abs_shap))) +
+  geom_col(fill = "grey40") +
+  labs(x = "Mean |SHAP| (log-odds scale)", y = NULL)
+```
+
+```{r pdp}
+# Partial dependence: set a predictor to each grid value for 1,000 test clients and average the predictions
+set.seed(2026)
+pdp_sample <- test_data %>% slice_sample(n = 1000)
+pdp_results <- tibble()
+
+for (v in -2:8) {
+  tmp <- pdp_sample
+  tmp$PAY_1 <- v
+  pdp_results <- bind_rows(pdp_results, tibble(variable = "PAY_1 (September status)", value = v,
+                                               prob = mean(predict(xgb_fit, tmp, type = "prob")$.pred_Yes)))
+}
+
+limit_grid <- quantile(train_data$LIMIT_BAL, probs = seq(0.05, 0.95, by = 0.10))
+for (v in limit_grid) {
+  tmp <- pdp_sample
+  tmp$LIMIT_BAL <- v
+  pdp_results <- bind_rows(pdp_results, tibble(variable = "LIMIT_BAL (NT dollars)", value = v,
+                                               prob = mean(predict(xgb_fit, tmp, type = "prob")$.pred_Yes)))
+}
+
+pay0 <- pdp_results$prob[pdp_results$variable == "PAY_1 (September status)" & pdp_results$value == 0]
+pay2 <- pdp_results$prob[pdp_results$variable == "PAY_1 (September status)" & pdp_results$value == 2]
+```
+
+```{r pdp-plot, fig.cap = "Partial dependence of predicted default probability on September status and credit limit", fig.height = 2.6}
+ggplot(pdp_results, aes(value, prob)) +
+  geom_line() +
+  geom_point(size = 1) +
+  facet_wrap(~ variable, scales = "free_x") +
+  labs(x = NULL, y = "Average predicted probability")
+```
+
+We use two methods to interpret XGBoost, both suited to tree ensembles. SHAP values decompose each prediction into additive contributions from individual features. Averaging their absolute values gives a global feature-importance ranking (Figure 10). Partial dependence plots show how the average predicted risk changes as one feature varies (Figure 11).
+
+Recent repayment behaviour is the strongest predictor of default. The created variable count of delayed months and September status (`PAY_1`) are the two most important features. They are followed by average credit utilisation, the September bill, the credit limit and August repayment status. Payment amounts rank lower. 
+
+The partial dependence plot shows a sharp increase in predicted risk with repayment delays. Average predicted risk is `r round(100 * pay0, 0)`% for a client on revolving credit (status 0) and rises to `r round(100 * pay2, 0)`% for a client two months behind. This is consistent with the pattern Figure 2. Predicted risk falls as the credit limit increases up to about NT\$200,000 and then levels off. 
+
+
+Demographic variables contribute little to the predictions. The lasso shows a similar pattern (Table 9), which supports the conclusion that the feature ranking reflects the data rather than the behaviour of one model. These are predictive associations, not causal relationships. A higher credit limit does not cause clients to repay. The bank may already have considered these clients less risky when setting their credit limits.
+
+```{r lasso-or}
+lasso_or <- lasso_coefs %>%
+  filter(estimate != 0) %>%
+  arrange(desc(abs(estimate))) %>%
+  slice_head(n = 8) %>%
+  transmute(Feature = term, Coefficient = estimate, `Odds ratio per SD` = exp(estimate))
+kable(lasso_or, booktabs = TRUE, digits = 3, caption = "Largest lasso coefficients (log-odds of default, standardised predictors)")
+```
+
+**Interpretability of the SVM and the network.** The lasso is the most transparent model. Each coefficient represents a change in log-odds for a one-standard-deviation increase in a predictor, holding the other predictors constant.
+
+XGBoost is less transparent. Its hundreds of trees cannot be interpreted directly, but TreeSHAP provides exact and consistent feature attributions. The RBF SVM is harder to interpret because it defines its decision boundary in an infinite-dimensional feature space. It has no coefficients. Instead, each prediction depends on a weighted sum of similarities to thousands of support vectors. We can only explain it using post-hoc, model-agnostic methods such as permutation importance or Kernel SHAP. These methods are approximate and computationally expensive.
+
+The neural network is also a black box. It spreads each predictor's influence across thousands of weights in several layers, making direct interpretation difficult. It therefore requires post-hoc explanation methods as well.
+
+For lenders who must explain decisions to clients or regulators, interpretability is an important practical consideration. When predictive accuracy is similar, this favours the lasso or XGBoost over the SVM and neural network.
+
+## (b) Limitations, assumptions and possible biases
+
+```{r fairness}
+fair_table <- final_preds %>%
+  mutate(SEX = test_data$SEX) %>%
+  group_by(SEX) %>%
+  summarise(recall = sum(pred_class == "Yes" & truth == "Yes") / sum(truth == "Yes"),
+            flagged = mean(pred_class == "Yes"))
+```
+
+- **Time and place.** The data come from one Taiwanese bank in 2005, during a period of credit card debt problems in Taiwan. Default rates and repayment behaviour may have changed since then and may differ in other markets, including Uganda. The model assumes that future clients follow the same distribution as the training data. It would therefore need recalibration and ongoing monitoring before any practical use.
+- **Short history and data quality.** The dataset contains only six months of repayment history. The meanings of codes -2 and 0, as well as the additional education codes, come from informal sources rather than official documentation.
+- **Independence.** All four models assume that clients are independent. This does not account for economic shocks that may affect many clients at the same time.
+- **Fairness.** `SEX`, `AGE` and `MARRIAGE` are protected characteristics in many lending laws. In our test set the model flags `r round(100 * fair_table$flagged[fair_table$SEX == "Male"], 0)`% of men and `r round(100 * fair_table$flagged[fair_table$SEX == "Female"], 0)`% of women, with recall of `r round(fair_table$recall[fair_table$SEX == "Male"], 2)` and `r round(fair_table$recall[fair_table$SEX == "Female"], 2)`. In practice these variables should be removed or tested for disparate impact. Credit limit also reflects the bank's previous lending decisions, so the model may reproduce existing lending biases.
+- **Threshold and cost.** The F2 threshold gives recall twice the weight of precision. This reflects the assumption that missing a defaulter is more costly than raising a false alarm. A lender with actual cost estimates should use them to set the threshold.
+- **SVM tuning.** We tuned the SVM on a subsample, which may put it at a slight disadvantage compared with the other models.
+
+# 5. Deployment
+
+## (a) Saving the models and their preprocessing
+
+```{r save-model, echo = TRUE}
+dir.create("app", showWarnings = FALSE)
+# Each workflow holds the fitted model and its full preprocessing recipe
+saveRDS(lasso_fit, "app/lasso_model.rds")
+saveRDS(xgb_fit,   "app/xgb_model.rds")
+saveRDS(svm_fit,   "app/svm_model.rds")
+# Neural network: the prepped recipe plus the trained weights, so the app needs no Python
+saveRDS(list(recipe = dnn_rec, weights = get_weights(dnn_final)), "app/dnn_model.rds")
+
+# Thresholds (chosen on training data), the final model's name and unseen test clients
+saveRDS(list(thresholds = threshold_table %>% select(model, threshold), final = final_name), "app/settings.rds")
+write_csv(test_data, "app/test_clients.csv")
+```
+
+Each tidymodels workflow is saved as a single `.rds` file that holds both the fitted model and the full preprocessing recipe. That covers the engineered features, the log transforms, dummy coding and the training means and standard deviations used for scaling. New data in the raw format therefore goes through exactly the steps learned on training data. 
+
+For the neural network, we save the preprocessing recipe separately from the trained weights. Once trained, the network is a fixed sequence of matrix operations. Each hidden layer computes $h_k = \text{ReLU}(\text{BN}(h_{k-1}W_k + b_k))$. 
+Batch normalisation uses the means and variances stored during training, and the output layer applies a sigmoid function. The app performs these calculations in plain R, avoiding the need to install TensorFlow on the server.
+
+All models were fitted using the training set only. The test clients therefore remain unseen and can be used to demonstrate the app's performance without data leakage. The only preprocessing step outside the pipeline is the recoding of undocumented`EDUCATION` and `MARRIAGE` codes. The app avoids this step by offering only valid categories.
+
+## (b) Interactive application
+
+We built an R Shiny application (`app/app.R`). The user enters a client's credit limit, demographics and six months of repayment status, bills and payments. The app returns the predicted probability of default from all four models side by side, each with its own risk decision. The final model (`r final_name`) is highlighted, and the app reports how many models flag the client. Agreement across models gives the user confidence, while disagreement marks a borderline client who deserves a closer look. A batch tab accepts a CSV file of clients and returns a downloadable file with all four probabilities.
+
+**Public URL:** <https://q5rtpm-kuzira-cynthia.shinyapps.io/credit-default-risk/>
+
+## (c) The application on unseen observations
+
+```{r deploy-check}
+# Reload everything from disk, as the app does
+lasso_app <- readRDS("app/lasso_model.rds")
+xgb_app   <- readRDS("app/xgb_model.rds")
+svm_app   <- readRDS("app/svm_model.rds")
+dnn_app   <- readRDS("app/dnn_model.rds")
+
+set.seed(7)
+new_clients <- test_data %>% slice_sample(n = 6)
+
+# Neural network forward pass in plain R. Each hidden layer stores 6 weight arrays:
+# dense kernel, dense bias, then batch-norm gamma, beta, moving mean and moving variance.
+# Dropout is switched off at prediction time, and batch norm uses its moving averages.
+w <- dnn_app$weights
+h <- bake(dnn_app$recipe, new_data = new_clients, all_predictors(), composition = "matrix")
+n_hidden <- (length(w) - 2) / 6
+for (k in 1:n_hidden) {
+  s <- 6 * (k - 1)
+  z <- sweep(h %*% w[[s + 1]], 2, w[[s + 2]], "+")                    # dense layer
+  z <- sweep(sweep(z, 2, w[[s + 5]], "-"), 2, sqrt(w[[s + 6]] + 1e-3), "/")  # batch norm
+  z <- sweep(sweep(z, 2, w[[s + 3]], "*"), 2, w[[s + 4]], "+")
+  h <- pmax(z, 0)                                                     # ReLU
+}
+z <- h %*% w[[length(w) - 1]] + as.numeric(w[[length(w)]])           # output layer
+dnn_r_prob <- as.vector(1 / (1 + exp(-z)))                            # sigmoid
+
+# Check that the R forward pass reproduces Keras
+keras_prob <- as.vector(predict(dnn_final, bake(dnn_rec, new_data = new_clients, all_predictors(),
+                                                composition = "matrix"), verbose = 0))
+max_diff <- max(abs(dnn_r_prob - keras_prob))
+
+deploy_check <- tibble(
+  Client = 1:6,
+  Actual = new_clients$default,
+  Lasso = predict(lasso_app, new_clients, type = "prob")$.pred_Yes,
+  XGBoost = predict(xgb_app, new_clients, type = "prob")$.pred_Yes,
+  SVM = predict(svm_app, new_clients, type = "prob")$.pred_Yes,
+  `Neural net` = dnn_r_prob)
+kable(deploy_check, booktabs = TRUE, digits = 3,
+      caption = "Default probabilities from the reloaded models for six test clients not used in fitting")
+```
+
+Table 10 shows that the saved models, reloaded from disk, score raw test clients that played no part in fitting or tuning. The plain-R network reproduces the Keras predictions to within `r signif(max_diff, 2)`, confirming that the app's network is the trained model. The app's "Load a random test client" button repeats this check interactively. It fills the form with a held-out client, returns all four predictions and shows the true outcome. Please see example images in the annex. If the hosted app is unavailable, it can be run locally from the repository with `shiny::runApp("app")`.
+
+
+## Overall conclusion
+
+The models learn useful but limited predictive signal. The strongest signal comes from recent repayment delays and credit-utilisation behaviour, while demographic variables add relatively little. XGBoost is preferred when predictive performance and deployment speed are prioritised; lasso remains the easiest model to explain. The test set was used only after model development, so the final comparison is a more honest estimate of generalisation than training performance. Before operational use, the model would require current local data, recalibration, subgroup fairness assessment, monitoring for drift and a documented decision-cost policy.
+
+# 6. Report and Code
+
+**Code repository:** https://github.com/CynthiaKuzira/statistical_learning_exam
+
+**Data source.** Yeh, I-C. (2009). *Default of Credit Card Clients* [Dataset]. UCI Machine Learning Repository. https://doi.org/10.24432/C55S3H
+
+**Software and tools.** R (R Core Team), with the packages tidyverse, tidymodels (rsample, recipes, parsnip, tune, dials, yardstick, workflows), glmnet, xgboost, kernlab, keras3 with the TensorFlow backend, corrplot, knitr, shiny and rsconnect. The app is hosted on shinyapps.io.
+
+**AI assistance.** We used Claude to help decide the best dataset we could use for both svm and deep neural network and to get the code for the deep neural network, creating an r shiny app, making some decisions where we were unsure and correcting any of our code that was not working out.
+
+**Declaration.** We declare that this report is our own work, and that all data sources, software and tools used, including AI assistance, are acknowledged above.
+
+| Name | Signature | Date |
+|:-----|:----------|:-----|
+| Nabayima Fatuma | | |
+| Kuzira Cynthia | | |
+
+**Statement of contributions.** Nabayima Fatuma contributed to probem formualtion and  neural network implementation, model interpretation, and report preparation.
+Kuzira Cynthia contributed to data preparation, exploratoy data analysis, contributed to model tuning, model interpretation, deployment. Both members contributed to reviewing the
+analysis, interpreting the results and editing the final report.
+
+# References {-}
+
+Chen, T. and Guestrin, C. (2016). XGBoost: A scalable tree boosting system. *Proceedings of the 22nd ACM SIGKDD Conference on Knowledge Discovery and Data Mining*, 785-794.
+
+Cortes, C. and Vapnik, V. (1995). Support-vector networks. *Machine Learning*, 20(3), 273-297.
+
+Friedman, J. H. (2001). Greedy function approximation: A gradient boosting machine. *Annals of Statistics*, 29(5), 1189-1232.
+
+Goodfellow, I., Bengio, Y. and Courville, A. (2016). *Deep Learning*. MIT Press.
+
+James, G., Witten, D., Hastie, T. and Tibshirani, R. (2021). *An Introduction to Statistical Learning with Applications in R* (2nd ed.). Springer.
+
+Kingma, D. P. and Ba, J. (2015). Adam: A method for stochastic optimization. *International Conference on Learning Representations*.
+
+Kuhn, M. and Silge, J. (2022). *Tidy Modeling with R*. O'Reilly.
+
+Lundberg, S. M. and Lee, S.-I. (2017). A unified approach to interpreting model predictions. *Advances in Neural Information Processing Systems*, 30.
+
+Platt, J. (1999). Probabilistic outputs for support vector machines and comparisons to regularized likelihood methods. *Advances in Large Margin Classifiers*, 61-74.
+
+Saito, T. and Rehmsmeier, M. (2015). The precision-recall plot is more informative than the ROC plot when evaluating binary classifiers on imbalanced datasets. *PLOS ONE*, 10(3), e0118432.
+
+Srivastava, N., Hinton, G., Krizhevsky, A., Sutskever, I. and Salakhutdinov, R. (2014). Dropout: A simple way to prevent neural networks from overfitting. *Journal of Machine Learning Research*, 15, 1929-1958.
+
+Tibshirani, R. (1996). Regression shrinkage and selection via the lasso. *Journal of the Royal Statistical Society, Series B*, 58(1), 267-288.
+
+Yeh, I-C. and Lien, C-H. (2009). The comparisons of data mining techniques for the predictive accuracy of probability of default of credit card clients. *Expert Systems with Applications*, 36(2), 2473-2480.
+
+\newpage
+\newpage
+
+# Annex: Screenshots of the deployed app {-}
+
+```{r app-screenshot-1, fig.cap = "The deployed app showing predictions from all four models for a held-out test client", out.width = "90%"}
+knitr::include_graphics("app_image.png")
+```
+
+```{r app-screenshot-2, fig.cap = "The deployed app: second view", out.width = "90%"}
+knitr::include_graphics("app_image2.png")
+```
+
+\newpage
+
+# Appendix A: R code for the analysis {-}
+
+```{r ref.label = setdiff(knitr::all_labels(), "app-code"), echo = TRUE, eval = FALSE}
+```
+
+\newpage
+
+# Appendix B: Shiny app code (app/app.R) {-}
+
+```{r app-code, file = "app/app.R", echo = TRUE, eval = FALSE}
+```
+
+```{r ref.label = knitr::all_labels(), echo = TRUE, eval = FALSE}
+
