@@ -33,7 +33,6 @@ limit.
 | `Exam-report-final.Rmd` | The final report, with all the analysis and explanations |
 | `Exam-code.Rmd` | The R code for the analysis |
 | `app/` | The Shiny app and the saved models it uses |
-| `app_image.png`, `app_image2.png` | Screenshots of the app |
 
 ## The app
 
